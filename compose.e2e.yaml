@@ -1,0 +1,47 @@
+# End-to-end tests with Robot Framework. The report is written to e2e/results/.
+#   docker compose -f compose.e2e.yaml up --build --abort-on-container-exit --exit-code-from robot
+# With the real Qwen (Ollama must be running on this computer), put E2E=qwen before the command.
+# To run only a part, use Robot's options: ROBOT_OPTIONS="--suite 08_web" or "--include negative".
+name: teleqwen-e2e
+
+services:
+  robot:
+    build: e2e
+    environment:
+      - E2E=${E2E:-scripted}
+      - ROBOT_OPTIONS
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3.5:2b}
+    volumes:
+      - ${E2E_RESULTS:-./e2e/results}:/results
+    networks:
+      default:
+        # The application believes it is talking to Telegram.
+        aliases: [api.telegram.org]
+    depends_on:
+      app:
+        condition: service_healthy
+      search:
+        condition: service_healthy
+
+  # The same image used in production. A small runner starts and stops the bot when a test asks.
+  app:
+    build: .
+    command: ["python", "/e2e/runner.py"]
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./e2e/app:/e2e:ro
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/state', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  search:
+    extends:
+      file: docker/search.yaml
+      service: search

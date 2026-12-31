@@ -1,145 +1,131 @@
-# Discovering and handling tools
-import logging
-import pkgutil
-import importlib
+"""Describe Python functions to the model and run the calls it requests."""
 import inspect
-from teleqwen.agent import tools
 import re
-from typing import get_type_hints, get_origin, get_args, Union, Literal
 import types
+from collections.abc import Callable, Iterable
+from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
-def python_type_to_json_type(annotation):
-    origin = get_origin(annotation)
+JSON_TYPES = {
+    str: "string",
+    int: "integer",
+    float: "number",
+    bool: "boolean",
+    list: "array",
+    dict: "object",
+    type(None): "null",
+}
+
+
+def type_to_schema(annotation: Any) -> dict[str, Any]:
+    origin, args = get_origin(annotation), get_args(annotation)
 
     if origin in (Union, types.UnionType):
-        args = get_args(annotation)
-        return list(dict.fromkeys(
-            python_type_to_json_type(arg) for arg in args
-        ))
-
+        return _union_schema([type_to_schema(arg) for arg in args])
     if origin is Literal:
-        args = get_args(annotation)
-        return python_type_to_json_type(type(args[0]))
-
-    if origin in (list, tuple):
-        return "array"
-
+        names = list(dict.fromkeys(type_to_schema(type(value))["type"] for value in args))
+        return {"type": names[0] if len(names) == 1 else names, "enum": list(args)}
+    if origin is list:
+        return {"type": "array", "items": type_to_schema(args[0])}
     if origin is dict:
-        return "object"
-
-    return {
-        str: "string",
-        int: "integer",
-        float: "number",
-        bool: "boolean",
-        list: "array",
-        dict: "object",
-        type(None): "null",
-    }.get(annotation, "string")
+        return {"type": "object"}
+    if annotation in JSON_TYPES:
+        return {"type": JSON_TYPES[annotation]}
+    raise ValueError(f"Unsupported tool parameter type: {annotation}")
 
 
-def function_to_schema(func):
-    signature = inspect.signature(func)
+def _union_schema(options: list[dict[str, Any]]) -> dict[str, Any]:
+    names: list[str] = []
+    for option in options:
+        names += [option["type"]] if isinstance(option["type"], str) else option["type"]
+    schema: dict[str, Any] = {"type": list(dict.fromkeys(names))}
+
+    items = [option["items"] for option in options if "items" in option]
+    if len(items) == 1:
+        schema["items"] = items[0]
+    # An enum restricts the whole value, so every option must have fixed values.
+    if any("enum" in option for option in options) and all(
+        "enum" in option or option["type"] == "null" for option in options
+    ):
+        schema["enum"] = [value for option in options for value in option.get("enum", [None])]
+    return schema
+
+
+def matches(value: Any, annotation: Any) -> bool:
+    """Check a JSON value against a type hint supported by type_to_schema."""
+    origin, args = get_origin(annotation), get_args(annotation)
+
+    if origin in (Union, types.UnionType):
+        return any(matches(value, arg) for arg in args)
+    if origin is Literal:
+        return any(type(value) is type(arg) and value == arg for arg in args)
+    if origin is list:
+        return isinstance(value, list) and all(matches(item, args[0]) for item in value)
+    if origin is dict:
+        return isinstance(value, dict)
+    if annotation is float:
+        return type(value) in (int, float)
+    # Exact match: in Python a bool is also an int, but not in JSON.
+    return type(value) is annotation
+
+
+def function_to_schema(func: Callable[..., Any]) -> dict[str, Any]:
     hints = get_type_hints(func)
-    doc = inspect.getdoc(func) or ""
-
-    # Description before Args:
-    description = doc.split("Args:")[0].strip()
-
-    # Extract argument descriptions
-    arg_descriptions = {}
-
-    if "Args:" in doc:
-        args_section = doc.split("Args:", 1)[1]
-
-        for line in args_section.splitlines():
-            match = re.match(r"^\s*(\w+):\s*(.+)", line)
-            if match:
-                arg_descriptions[match.group(1)] = match.group(2)
+    description, _, args_section = (inspect.getdoc(func) or "").partition("Args:")
+    arg_descriptions = dict(re.findall(r"^[ \t]*(\w+):[ \t]*(.+)", args_section, re.MULTILINE))
 
     properties = {}
     required = []
-
-    for name, param in signature.parameters.items():
-        annotation = hints.get(name, str)
-
-        prop = {
-            "type": python_type_to_json_type(annotation),
-            "description": arg_descriptions.get(name, "")
+    for name, param in inspect.signature(func).parameters.items():
+        if name not in hints:
+            raise ValueError(f"Missing type hint: {func.__name__}({name})")
+        properties[name] = {
+            **type_to_schema(hints[name]),
+            "description": arg_descriptions.get(name, ""),
         }
-
-        if get_origin(annotation) is Literal:
-            prop["enum"] = list(get_args(annotation))
-
-        properties[name] = prop
-
         if param.default is inspect.Parameter.empty:
             required.append(name)
         else:
-            prop["default"] = param.default
+            properties[name]["default"] = param.default
 
     return {
         "type": "function",
         "function": {
             "name": func.__name__,
-            "description": description,
-            "parameters": {
-                "type": "object",
-                "properties": properties,
-                "required": required
-            }
-        }
+            "description": description.strip(),
+            "parameters": {"type": "object", "properties": properties, "required": required},
+        },
     }
 
-def discover_tools():
-    # contains the name of the function and a reference to the function itself
-    registry = {}
-    # list of dictionaries that describe functions, used to inform Qwen about which tools are available and how to use them
-    schemas = []
 
-    for module_info in pkgutil.iter_modules(tools.__path__):
-        module = importlib.import_module(
-            f"{tools.__name__}.{module_info.name}"
-        )
+class Notice(str):
+    """A result shown to the user as it is, whatever the model says about it."""
 
-        for name, func in inspect.getmembers(module, inspect.isfunction):
-            if name.startswith("_") or func.__module__ != module.__name__:
-                continue
-            registry[name] = func
-            schemas.append(function_to_schema(func))
-
-    return registry, schemas
 
 class ToolRegistry:
-    _instance = None
+    """The tools available to the model. Only the functions listed here can be called."""
 
-    def __new__(cls):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
+    def __init__(self, functions: Iterable[Callable[..., Any]], private: Iterable[Callable[..., Any]] = ()):
+        private = list(private)
+        # Tools that handle personal data, blocked while web content is being used.
+        self.private = {func.__name__ for func in private}
+        self._functions: dict[str, Callable[..., Any]] = {}
+        self.schemas: list[dict[str, Any]] = []
+        for func in [*functions, *private]:
+            if func.__name__ in self._functions:
+                raise ValueError(f"Duplicate tool: {func.__name__}")
+            self._functions[func.__name__] = func
+            self.schemas.append(function_to_schema(func))
 
-    def __init__(self):
-        if getattr(self, "_initialized", False):
-            return
-
-        logging.info("Initializing ToolRegistry")
-
-        self.registry, self.tools = discover_tools()
-        self._initialized = True
-
-    def execute(self, name: str, arguments: dict):
-        if name not in self.registry:
+    def execute(self, name: str, arguments: dict[str, Any]) -> Any:
+        if name not in self._functions:
             raise ValueError(f"Unknown tool: {name}")
-
         if not isinstance(arguments, dict):
             raise ValueError("Tool arguments must be an object")
 
-        func = self.registry[name]
+        func = self._functions[name]
         bound = inspect.signature(func).bind(**arguments)
         hints = get_type_hints(func)
         for argument, value in bound.arguments.items():
-            expected = hints.get(argument)
-            if expected is not None and type(value) is not expected:
+            if not matches(value, hints[argument]):
                 raise ValueError(f"Invalid type for argument: {argument}")
-
         return func(**arguments)

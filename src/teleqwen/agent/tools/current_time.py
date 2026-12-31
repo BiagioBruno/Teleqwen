@@ -1,7 +1,7 @@
 from datetime import datetime
-import logging
+
 
 def current_time() -> str:
-    """Return the current local date and time"""
-    logging.info("execute current_time tool")
-    return datetime.now().isoformat()
+    """Return the current local weekday, date, time and UTC offset."""
+    now = datetime.now().astimezone()
+    return f"{now:%A}, {now.isoformat(timespec='seconds')}"

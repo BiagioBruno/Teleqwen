@@ -1,0 +1,4 @@
+*
+!library/*.py
+!suites/*.robot
+!suites/*.resource

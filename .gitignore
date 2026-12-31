@@ -27,3 +27,6 @@ data/
 # Local OS files and logs
 .DS_Store
 *.log
+
+# End-to-end test reports
+e2e/results/

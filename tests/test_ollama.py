@@ -4,14 +4,16 @@ from unittest.mock import patch
 
 import httpx
 
-from teleqwen.services.ollama import OllamaError, chat
+from teleqwen.config import Settings
+from teleqwen.services.ollama import OllamaError, Reply, chat
 
 
 class OllamaTests(unittest.IsolatedAsyncioTestCase):
     async def request(self, handler):
         client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         with patch("teleqwen.services.ollama.httpx.AsyncClient", return_value=client):
-            return await chat([{"role": "user", "content": "hello"}], [], "http://localhost:11434/api/chat", "test")
+            settings = Settings("token", model="test", num_ctx=9000, num_predict=700)
+            return await chat([{"role": "user", "content": "hello"}], [], settings)
 
     async def test_request_and_answer(self):
         def handler(request):
@@ -22,20 +24,33 @@ class OllamaTests(unittest.IsolatedAsyncioTestCase):
                 "tools": [],
                 "stream": False,
                 "think": False,
-                "options": {"num_ctx": 4096, "num_predict": 512},
+                "options": {"temperature": 0.3, "presence_penalty": 0, "num_ctx": 9000, "num_predict": 700},
             })
             return httpx.Response(200, json={"message": {"role": "assistant", "content": " answer "}})
-        self.assertEqual(await self.request(handler), {"role": "assistant", "content": " answer "})
+        self.assertEqual(await self.request(handler), Reply({"role": "assistant", "content": " answer "}))
 
-    async def test_unavailable_server_or_model(self):
-        for status in [404, 500]:
-            with self.subTest(status=status), self.assertRaisesRegex(OllamaError, "Cannot reach Ollama"):
-                await self.request(lambda request: httpx.Response(status, text="private details"))
-        for error in [httpx.ConnectError("private details"), httpx.ReadTimeout("private details")]:
+    async def test_failures_have_distinct_messages(self):
+        for failure, expected in [
+            (404, "Model not available. Run: ollama pull test"),
+            (500, "Ollama returned an error (HTTP 500)."),
+            (httpx.ConnectError("private details"), "Cannot reach Ollama. Check that it is running."),
+            (httpx.ReadTimeout("private details"), "Ollama took too long to respond."),
+        ]:
             def handler(request):
-                raise error
-            with self.subTest(error=error), self.assertRaisesRegex(OllamaError, "Cannot reach Ollama"):
+                if isinstance(failure, Exception):
+                    raise failure
+                return httpx.Response(failure, text="private details")
+            with self.subTest(failure=failure), self.assertRaises(OllamaError) as caught:
                 await self.request(handler)
+            self.assertEqual(str(caught.exception), expected)
+
+    async def test_truncated_replies(self):
+        message = {"role": "assistant", "content": "partial"}
+        body = {"message": message, "done_reason": "length"}
+        self.assertEqual(await self.request(lambda request: httpx.Response(200, json=body)), Reply(message, True))
+        message["tool_calls"] = [{"function": {"name": "save_note", "arguments": {}}}]
+        with self.assertRaisesRegex(OllamaError, "cut off"):
+            await self.request(lambda request: httpx.Response(200, json=body))
 
     async def test_invalid_responses(self):
         for body in ["invalid", "[]", "{}", '{"message": null}']:
@@ -78,4 +93,4 @@ class OllamaTests(unittest.IsolatedAsyncioTestCase):
                 message["content"] = content
             with self.subTest(content=content):
                 response = await self.request(lambda request: httpx.Response(200, json={"message": message}))
-                self.assertEqual(response, message)
+                self.assertEqual(response, Reply(message))

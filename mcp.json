@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "web": {
+      "command": "uvx",
+      "args": ["duckduckgo-mcp-server==0.8.0"],
+      "env": {"DDG_REF_URL_THRESHOLD": "0"},
+      "tools": {
+        "search": {
+          "name": "web_search",
+          "description": "Search the web for news, current events, prices, weather and facts you do not know. Returns titles, URLs and short summaries.",
+          "parameters": ["query"]
+        },
+        "fetch_content": {
+          "name": "read_web_page",
+          "description": "Read the text of a web page. Use it after web_search when the summaries are not enough.",
+          "parameters": ["url"]
+        }
+      }
+    }
+  }
+}

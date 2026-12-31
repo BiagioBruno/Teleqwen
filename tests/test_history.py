@@ -1,10 +1,11 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from teleqwen.storage.history import History, MAX_TURNS, SYSTEM_PROMPT
+from teleqwen.storage.history import History, estimate_tokens
+
+LIMIT = 200
 
 
 class HistoryTests(unittest.TestCase):
@@ -12,38 +13,66 @@ class HistoryTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.path = Path(temporary.name) / "data" / "history.json"
-        self.history = History(self.path)
+        self.history = History(self.path, LIMIT)
 
     def test_context_and_chat_survive_restart(self):
         self.assertTrue(self.history.connect(123))
         self.history.append("Hello 😀", "Hello!")
-        restored = History(self.path)
+        restored = History(self.path, LIMIT)
         self.assertTrue(restored.connect(123))
         self.assertFalse(restored.connect(456))
-        self.assertEqual(restored.prompt("Next"), [
-            {"role": "system", "content": SYSTEM_PROMPT},
+        self.assertEqual(restored.messages, [
             {"role": "user", "content": "Hello 😀"},
             {"role": "assistant", "content": "Hello!"},
-            {"role": "user", "content": "Next"},
         ])
 
-    def test_only_recent_complete_exchanges_are_saved(self):
-        for number in range(MAX_TURNS + 3):
+    def test_old_exchanges_are_dropped_in_bulk(self):
+        sizes = []
+        for number in range(60):
             self.history.append(str(number), "answer")
-        messages = History(self.path).messages
-        self.assertEqual(len(messages), 2 * MAX_TURNS)
-        self.assertEqual(messages[0]["content"], "3")
-        self.assertEqual(messages[-2]["content"], str(MAX_TURNS + 2))
-        self.assertEqual([message["role"] for message in messages], ["user", "assistant"] * MAX_TURNS)
+            messages = self.history.messages
+            sizes.append(len(messages))
+            self.assertLessEqual(sum(estimate_tokens(item["content"]) for item in messages), LIMIT)
+            self.assertEqual(messages[-2]["content"], str(number))
+            self.assertEqual([item["role"] for item in messages], ["user", "assistant"] * (len(messages) // 2))
+        # Most messages only extend the prompt, so Ollama can reuse its cache.
+        drops = sum(after < before for before, after in zip(sizes, sizes[1:]))
+        self.assertGreater(drops, 0)
+        self.assertLess(drops, 10)
+        self.assertEqual(History(self.path, LIMIT).messages, self.history.messages)
+
+    def test_large_exchanges(self):
+        self.history.append("old", "answer")
+        self.history.append("x" * 560, "answer")
+        self.assertEqual([item["content"] for item in self.history.messages], ["x" * 560, "answer"])
+        before = self.path.read_bytes()
+        with self.assertLogs(level="WARNING"):
+            self.history.append("x" * 4000, "answer")
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.history.messages[-2]["content"], "x" * 560)
+
+    def test_file_is_private(self):
+        self.history.connect(1)
+        self.path.chmod(0o644)
+        self.history.append("question", "answer")
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_lower_limit_applies_to_a_saved_history(self):
+        for number in range(10):
+            self.history.append(str(number), "answer")
+        before = self.path.read_bytes()
+        restored = History(self.path, 50)
+        self.assertLess(len(restored.messages), 20)
+        self.assertEqual(restored.messages[-2]["content"], "9")
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_clear_removes_context_but_keeps_the_same_chat(self):
         self.history.connect(123)
         self.history.append("question", "answer")
         self.history.clear()
-        restored = History(self.path)
+        restored = History(self.path, LIMIT)
         self.assertEqual(restored.messages, [])
         self.assertFalse(restored.connect(456))
-        self.assertEqual(len(restored.prompt("Again")), 2)
 
     def test_failed_write_keeps_the_previous_file(self):
         self.history.append("saved", "answer")
@@ -55,10 +84,10 @@ class HistoryTests(unittest.TestCase):
 
     def test_failed_changes_keep_memory_and_disk_in_sync(self):
         self.history.connect(123)
-        for number in range(MAX_TURNS):
+        for number in range(5):
             self.history.append(str(number), "answer")
         before = self.path.read_bytes()
-        prompt = self.history.prompt("next")
+        prompt = list(self.history.messages)
         for operation in [lambda: self.history.append("failed", "answer"), self.history.clear]:
             for failure in ["write_text", "replace"]:
                 with self.subTest(operation=operation, failure=failure):
@@ -66,10 +95,10 @@ class HistoryTests(unittest.TestCase):
                         with self.assertRaises(OSError):
                             operation()
                     self.assertEqual(self.path.read_bytes(), before)
-                    self.assertEqual(self.history.prompt("next"), prompt)
+                    self.assertEqual(list(self.history.messages), prompt)
                     self.assertEqual(self.history.chat_id, 123)
         self.history.append("successful", "answer")
-        restored = History(self.path)
+        restored = History(self.path, LIMIT)
         self.assertEqual(restored.messages, self.history.messages)
         self.assertNotIn("failed", [message["content"] for message in restored.messages])
 
@@ -82,11 +111,19 @@ class HistoryTests(unittest.TestCase):
                 self.assertIsNone(self.history.chat_id)
                 self.assertFalse(self.path.exists())
         self.assertTrue(self.history.connect(456))
-        self.assertEqual(History(self.path).chat_id, 456)
+        self.assertEqual(History(self.path, LIMIT).chat_id, 456)
 
-    def test_invalid_json_is_not_silently_discarded(self):
+    def test_invalid_file_is_reported_and_not_overwritten(self):
         self.path.parent.mkdir()
-        self.path.write_text("invalid json")
-        with self.assertRaises(json.JSONDecodeError):
-            History(self.path)
-        self.assertEqual(self.path.read_text(), "invalid json")
+        for content in [
+            "invalid json", "[]", "null", '{"chat_id": "1"}', '{"chat_id": true}', '{"messages": {}}',
+            '{"messages": [{"role": "user", "content": "alone"}]}',
+            '{"messages": [{"role": "user", "content": "a"}, {"role": "user", "content": "b"}]}',
+            '{"messages": [{"role": "user", "content": 1}, {"role": "assistant", "content": "b"}]}',
+            '{"messages": [1, 2]}',
+        ]:
+            with self.subTest(content=content):
+                self.path.write_text(content)
+                with self.assertRaisesRegex(ValueError, "Invalid history file: .*history.json"):
+                    History(self.path, LIMIT)
+                self.assertEqual(self.path.read_text(), content)

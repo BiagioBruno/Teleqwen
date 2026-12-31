@@ -1,0 +1,37 @@
+# Bot and web search in containers, Ollama on this computer: bash start.sh --docker
+# To run Ollama in Docker too, see compose.ollama.yaml.
+name: teleqwen
+
+services:
+  teleqwen:
+    build: .
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 100
+    init: true
+    mem_limit: 512m
+    # Values without "=" are passed only if they are set.
+    environment:
+      - TELEQWEN_TOKEN=${TELEQWEN_TOKEN:?Use bash start.sh --docker or set TELEQWEN_TOKEN}
+      - OLLAMA_URL=${TELEQWEN_DOCKER_OLLAMA_URL:-http://host.docker.internal:11434}
+      - OLLAMA_MODEL
+      - OLLAMA_NUM_CTX
+      - OLLAMA_NUM_PREDICT
+      - TELEQWEN_HISTORY_TOKENS
+      - TELEQWEN_REQUEST_TIMEOUT
+      - TELEQWEN_ALLOWED_CHAT_ID
+      - TZ=${TZ:-Europe/Rome}
+    volumes:
+      - ./data:/app/data
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      search:
+        condition: service_healthy
+    stop_grace_period: 20s
+
+  search:
+    extends:
+      file: docker/search.yaml
+      service: search

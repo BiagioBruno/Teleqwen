@@ -1,0 +1,26 @@
+# The web search server, shared by compose.yaml and compose.e2e.yaml.
+services:
+  search:
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 100
+    build:
+      context: ..
+      dockerfile: docker/search.Dockerfile
+    init: true
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      DDG_ALLOWED_HOSTS: "search:8000,localhost:8000"
+      DDG_REF_URL_THRESHOLD: "0"
+    # The log contains the user's searches: do not show or store it.
+    attach: false
+    logging:
+      driver: none
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 4s
+      retries: 12

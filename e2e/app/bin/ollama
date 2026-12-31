@@ -1,0 +1,35 @@
+#!/usr/bin/env python
+"""Stands in for the ollama program: `serve` answers locally with what the test has scripted."""
+import http.server
+import os
+import sys
+import urllib.error
+import urllib.request
+
+if sys.argv[1:] != ["serve"] or os.getenv("FAKE_OLLAMA") == "broken":
+    sys.exit("cannot start")
+if any(name.startswith("TELEQWEN_") for name in os.environ):
+    sys.exit("received the bot's settings")
+
+
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def forward(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0))) or None
+        request = urllib.request.Request("http://robot:11434" + self.path, body, method=self.command)
+        try:
+            response = urllib.request.urlopen(request, timeout=60)
+        except urllib.error.HTTPError as error:
+            response = error
+        data = response.read()
+        self.send_response(response.status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    do_GET = do_POST = forward
+
+
+http.server.ThreadingHTTPServer(("127.0.0.1", 11434), Proxy).serve_forever()
